@@ -1,5 +1,5 @@
-#!/bin/bash
-
+#!/usr/bin/env bash
+#
 # nmrfolderfix
 #
 # Copyright 2021 University of Cincinnati
@@ -8,239 +8,426 @@
 # that will cause problems on a Windows file system. It checks for folders in user/nmr/ in the specified 
 # directory with names that either end in a period or that would be identical to names of folders in 
 # the same directory on a case-insensitive file-system (for example, user/nmr/Spectrum and 
-# user/nmr/spectrum). It checks whether all subfolders in the identified directories have finished 
-# fid or ser files, ensuring that data isn't currently being acquired in the directory. If data 
+# user/nmr/spectrum). It checks whether all subfolders in the identified directories have non-empty fid or 
+# finished ser files, ensuring that data isn't currently being acquired in the directory. If data 
 # is finished acquiring, the folder name is then fixed (either the period is removed, a (1) or (2) 
 # or (3) etc is appended to it, or both.) In the case of identically-named folders, the program only 
 # renames the most-recently formed folder and the program exits. If there are multiple instances of 
 # identically-named folders, the second-most recent folder will be renamed the next time the program 
 # is run and so-on. 
 
+set -o pipefail
+umask 077
 
-set -u
-
-##default parameter/flag settings -- change these if you wish
-
-ManagerEmail=''
+## Defaults
+ManagerEmail='ADDEMAILHERE@UNIVERSITY.EDU'
 SendmailPath='/usr/sbin'
 nmrFolderFlag='y'
+SerIdleMinutes=30
+RecheckDelaySeconds=10
 
-##functions
-
-#This function displays usage information if there is no recognizable input file argument.
-function Show_Usage() {
-	echo ""
-	echo "Usage: filenamefix [OPTIONS]... path/to/data"
-	echo ""
-	echo "Options"
-	echo " -h, -?, --help                           Show this help message."
-	echo ""
-	echo " -p, --path                               Set path to data (flag optional)."
-        echo ""
-	echo " -e, --email (default '')                 Provide an email address to receive emails when"
-	echo "                                          folders are renamed."
-	echo ""
-	echo " -n, --nmr (default 'y')                  Set to 'y' for the default /(user)/nmr/(data set)/(expt #)" 
-	echo "                                          data organization. Set it to 'n' for data organized as"
-	echo "                                          /(user)/(data set)/(expt #)"
-        echo ""
-	echo "For more information, please see the README file:"
-	echo "https://github.com/greenwoodad/nmrfolderfix/README.md"
-	echo ""
+Show_Usage() {
+    echo ""
+    echo "Usage: nmrfolderfix [OPTIONS]... path/to/data"
+    echo ""
+    echo "Options"
+    echo " -h, -?, --help                           Show this help message."
+    echo ""
+    echo " -p, --path                               Set path to data (flag optional)."
+    echo ""
+    echo " -e, --email (default '')                 Provide an email address to receive emails when"
+    echo "                                          folders are renamed."
+    echo ""
+    echo " -n, --nmr (default 'y')                  Set to 'y' for the default /(user)/nmr/(data set)/(expt #)"
+    echo "                                          data organization. Set it to 'n' for data organized as"
+    echo "                                          /(user)/(data set)/(expt #)"
+    echo ""
+    echo "For more information, please see the README file:"
+    echo "https://github.com/greenwoodad/nmrfolderfix/README.md"
+    echo ""
+    echo "The 30-minute ser idle interval and 10-second recheck delay are configured"
+    echo "near the beginning of the script."
+    echo ""
 }
 
-#This function parses options input
-function parse_flags () {
-
-while [[ ! -z "${1-}" ]] ; do
-	case "$1" in
-		-h|-\?|--help)
-			Show_Usage
-			exit 1
-			;;
-		-p|--path)
-			shift
-			DataPath="$1"
-			;;
-        	-e|--email)
-            		shift
-            		ManagerEmail="$1"
-            		;;
-		-n|--nmr)
-            		shift
-            		nmrFolderFlag="$1"
-            		;;
-                -*)
-			echo "Unknown option: \"$1\""
-			Show_Usage
-			exit 1
-			;;
-		*)
-			DataPath="$1"
-			;;			
-	esac
-
-	shift
-done
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
 }
 
-#This function is used to send emails when folders are renamed.
-function Send_Email () {
-{
-	echo "From: Do-Not-Reply@NMR-Facility"
-	echo "To: $1"
-	echo "Subject: NMR data renamed"
-	echo
-	echo "The spectrum $spectrum has been renamed to $newname" 
-} | "$SendmailPath"/sendmail -t
+log() {
+    printf '%s\n' "$*" >&2
 }
 
-#This function checks and makes sure there are fid or ser files in
-#all subdirectories of spectrum not updated within last 10 mins
- 
-function findfids () {
+parse_flags() {
+    DataPath=''
 
-        while IFS= read -r subfolder ; do
-                echo "looking in $subfolder"
-                if [[ `find "$subfolder/ser" -mmin +10 | egrep '.*'` ]]; then
-                        echo "there's a finished ser"
-                elif [[ `find "$subfolder/fid" -mmin +10 | egrep '.*'` &&  `find "$subfolder/format.temp" -mmin +10 | egrep '.*'` ]]; then
-                        fiddate=$(date -r "$subfolder/fid" +%s)
-                        formatdate=$(date -r "$subfolder/format.temp" +%s)
-                        formatdateplussec=$(($formatdate + 1))
-                        if [[ "$fiddate" -gt "$formatdateplussec" ]]; then
-                                echo "there's a finished fid"
-                        else
-                                echo "there's a fid but it's not finished"
-                                MoveFlag='n'
-                        fi
-                else
-                        MoveFlag='n'
-                        echo "no fid or ser yet-- skip this for now"
+    while (($#)); do
+        case "$1" in
+            -h|-\?|--help)
+                Show_Usage
+                exit 0
+                ;;
+            -p|--path)
+                (($# >= 2)) || die "Option $1 requires a path."
+                DataPath=$2
+                shift 2
+                ;;
+            -e|--email)
+                (($# >= 2)) || die "Option $1 requires an email address (use an empty string to disable email)."
+                ManagerEmail=$2
+                shift 2
+                ;;
+            -n|--nmr)
+                (($# >= 2)) || die "Option $1 requires y or n."
+                nmrFolderFlag=$2
+                shift 2
+                ;;
+            --)
+                shift
+                if (($#)); then
+                    [[ -z "$DataPath" ]] || die "Data path was specified more than once."
+                    (($# == 1)) || die "Only one data path may be specified."
+                    DataPath=$1
+                    shift
                 fi
-        done < <(echo "${subfolders}")
+                ;;
+            -*)
+                die "Unknown option: $1"
+                ;;
+            *)
+                [[ -z "$DataPath" ]] || die "Data path was specified more than once."
+                DataPath=$1
+                shift
+                ;;
+        esac
+    done
 
+    [[ "$nmrFolderFlag" == 'y' || "$nmrFolderFlag" == 'n' ]] ||
+        die "--nmr must be either 'y' or 'n'."
+
+    [[ "$ManagerEmail" != *$'\n'* && "$ManagerEmail" != *$'\r'* ]] ||
+        die "Email address must not contain newline characters."
 }
 
-#This function finds an appropriate name (that doesn't already exist) for a folder
-#that needs to be renamed
+Send_Email() {
+    local recipient=$1
+    local oldname=$2
+    local newname=$3
+    local sendmail="${SendmailPath}/sendmail"
 
-function getname () {
+    [[ -n "$recipient" ]] || return 0
 
-newnamebase="$1"
-newname="$newnamebase"
+    if [[ ! -x "$sendmail" ]]; then
+        log "WARNING: Email not sent; $sendmail is not executable."
+        return 1
+    fi
 
-for ((i=1;i<100;i++)); do
-
-	ExistsAlready=$(find "$DataPath" -maxdepth $MaxDepthNMR -type d -iwholename "$newname" -print -quit)
-
-	if ! [[ -n "$ExistsAlready" ]]; then
-		break
-	else
-		newname="$newnamebase($i)"
-	fi
-
-done
-
+    if {
+        printf 'From: Do-Not-Reply@NMR-Facility\n'
+        printf 'To: %s\n' "$recipient"
+        printf 'Subject: NMR data renamed\n'
+        printf '\n'
+        printf 'The spectrum %s has been renamed to %s\n' "$oldname" "$newname"
+    } | "$sendmail" -t; then
+        return 0
+    else
+        log "WARNING: Rename succeeded, but email notification failed."
+        return 1
+    fi
 }
 
-#Main body of script
+# Return success only if there is at least one immediate experiment
+# subdirectory and every such directory passes the existing Bruker checks.
+dataset_is_complete() {
+    local dataset=$1
+    local experiment
+    local found_experiment=0
+
+    while IFS= read -r -d '' experiment; do
+        found_experiment=1
+
+        if [[ -s "$experiment/fid" ]]; then
+            :
+        elif [[ -f "$experiment/ser" ]] &&
+             find "$experiment/ser" -maxdepth 0 -type f \
+                 -mmin "+${SerIdleMinutes}" -print -quit 2>/dev/null | grep -q .; then
+            :
+        else
+            return 1
+        fi
+    done < <(find "$dataset" -mindepth 1 -maxdepth 1 -type d -print0)
+
+    ((found_experiment == 1))
+}
+
+# Check, wait, and check again.
+dataset_is_stably_complete() {
+    local dataset=$1
+
+    dataset_is_complete "$dataset" || return 1
+
+    sleep "$RecheckDelaySeconds"
+
+    dataset_is_complete "$dataset"
+}
+
+# Test whether a proposed basename collides case-insensitively with any
+# immediate sibling entry, excluding the source directory itself.
+sibling_name_exists_casefolded() {
+    local parent=$1
+    local proposed=$2
+    local source=$3
+    local entry
+    local proposed_folded=${proposed,,}
+
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == "$source" ]] && continue
+
+        if [[ "${entry,,}" == "$proposed_folded" ]]; then
+            return 0
+        fi
+    done < <(find "$parent" -mindepth 1 -maxdepth 1 -printf '%f\0')
+
+    return 1
+}
+
+# Set DestinationPath to an unused sibling path.
+choose_destination() {
+    local source=$1
+    local desired_basename=$2
+    local parent=${source%/*}
+    local source_basename=${source##*/}
+    local candidate=$desired_basename
+    local suffix=1
+
+    while sibling_name_exists_casefolded "$parent" "$candidate" "$source_basename"; do
+        candidate="${desired_basename}(${suffix})"
+        ((suffix += 1))
+    done
+
+    DestinationPath="${parent}/${candidate}"
+}
+
+rename_dataset() {
+    local source=$1
+    local desired_basename=$2
+    local destination
+
+    [[ -d "$source" ]] || {
+        log "WARNING: Source directory no longer exists: $source"
+        return 1
+    }
+
+    choose_destination "$source" "$desired_basename"
+    destination=$DestinationPath
+
+    if ! mv -Tn -- "$source" "$destination"; then
+        log "ERROR: Could not rename $source to $destination"
+        return 1
+    fi
+
+    if [[ -e "$source" || -L "$source" || ! -d "$destination" ]]; then
+        log "ERROR: Rename was not completed (source/destination state changed): $source"
+        return 1
+    fi
+
+    Send_Email "$ManagerEmail" "$source" "$destination" || true
+    return 0
+}
+
+# Collect directories containing datasets.
+# Results are returned in the global DatasetParents array.
+collect_dataset_parents() {
+    local depth=$1
+    local required_name=$2
+    local item
+
+    DatasetParents=()
+
+    if [[ -n "$required_name" ]]; then
+        while IFS= read -r -d '' item; do
+            DatasetParents+=("$item")
+        done < <(
+            find "$DataPath" -mindepth "$depth" -maxdepth "$depth" \
+                -type d -name "$required_name" -print0
+        )
+    else
+        while IFS= read -r -d '' item; do
+            DatasetParents+=("$item")
+        done < <(
+            find "$DataPath" -mindepth "$depth" -maxdepth "$depth" \
+                -type d -print0
+        )
+    fi
+}
+
+# First pass: remove trailing periods.
+process_trailing_periods() {
+    local parent dataset basename desired
+
+    collect_dataset_parents "$ParentDepth" "$RequiredParentName"
+
+    for parent in "${DatasetParents[@]}"; do
+        while IFS= read -r -d '' dataset; do
+            basename=${dataset##*/}
+            desired=${basename%.}
+
+            if dataset_is_stably_complete "$dataset"; then
+                rename_dataset "$dataset" "$desired" || true
+            fi
+        done < <(
+            find "$parent" -mindepth 1 -maxdepth 1 \
+                -type d -name '*.' -print0
+        )
+    done
+}
+
+# Second pass: find case-insensitive duplicate dataset names.
+#
+# One find, one sort, one Perl grouping pass.
+# Timestamps are supplied by find, avoiding individual stat processes.
+#
+# The grouping key is the exact parent path plus the lowercase basename.
+# This ensures that only sibling directories are considered duplicates.
+#
+# Only the newest member of each duplicate group is returned.
+process_case_duplicates() {
+    local dataset
+    local DatasetDepth=$((ParentDepth + 1))
+    local CandidateFile
+
+    CandidateFile=$(mktemp "${TMPDIR:-/tmp}/nmrfolderfix-candidates.XXXXXX") ||
+        {
+            log "ERROR: Could not create temporary candidate file."
+            return 1
+        }
+
+    # Build the list of newest duplicate candidates.
+    # pipefail ensures errors from find, sort, or Perl are detected.
+    if ! find "$DataPath" \
+            -mindepth "$DatasetDepth" \
+            -maxdepth "$DatasetDepth" \
+            -type d \
+            -printf '%T@\t%p\0' |
+        LC_ALL=C sort -z -t $'\t' -k1,1nr -s |
+        REQUIRED_PARENT_NAME="$RequiredParentName" LC_ALL=C perl -0ne '
+            chomp;
+
+            my $tab = index($_, "\t");
+            next if $tab < 0;
+
+            my $path = substr($_, $tab + 1);
+
+            my $slash = rindex($path, "/");
+            next if $slash < 0;
+
+            my $parent = substr($path, 0, $slash);
+            my $basename = substr($path, $slash + 1);
+
+            my $required = $ENV{REQUIRED_PARENT_NAME};
+
+            if (length($required)) {
+                my $parent_name = $parent;
+                $parent_name =~ s{.*/}{};
+                next unless $parent_name eq $required;
+            }
+
+            my $key = $parent . "\0" . lc($basename);
+
+            if (!exists $first{$key}) {
+                $first{$key} = $path;
+                $count{$key} = 1;
+                push @order, $key;
+            } else {
+                ++$count{$key};
+            }
+
+            END {
+                for my $key (@order) {
+                    print $first{$key}, "\0" if $count{$key} > 1;
+                }
+            }
+        ' > "$CandidateFile"; then
+
+        rm -f -- "$CandidateFile"
+        log "ERROR: Duplicate-directory discovery failed; no duplicate renames attempted."
+        return 1
+    fi
+
+    # Process only the newest candidate in each duplicate group.
+    while IFS= read -r -d '' dataset; do
+        if dataset_is_stably_complete "$dataset"; then
+            rename_dataset "$dataset" "${dataset##*/}" || true
+        fi
+    done < "$CandidateFile"
+
+    rm -f -- "$CandidateFile"
+    return 0
+}
+
+## Main
 
 parse_flags "$@"
 
-#Exit if data path is not properly specified
-if ! [[ -d ${DataPath-} ]]; then
-	echo "Data Path ${DataPath-} does not exist. Exiting."
-	echo ""
-	Show_Usage
-	exit 1
-fi
+[[ -n "$DataPath" ]] || {
+    Show_Usage
+    die "A data path is required."
+}
 
-DataPath=$(echo "$DataPath" | sed 's:/*$::') #Remove any trailing / from DataPath
+[[ -d "$DataPath" ]] ||
+    die "Data path does not exist or is not a directory: $DataPath"
 
-#echo "data path = $DataPath"
+# Resolve to an absolute physical path.
+DataPath=$(cd -- "$DataPath" && pwd -P) ||
+    die "Could not resolve data path."
 
-#Define data path to search (with or without /nmr depending on nmrFolderFlag)
-	
-if [[ $nmrFolderFlag == 'n' ]]; then	
-	nmrFolder=''
-	MaxDepthNMR=2
+if [[ "$nmrFolderFlag" == 'n' ]]; then
+    ParentDepth=1
+    RequiredParentName=''
 else
-	nmrFolder='/nmr'
-	MaxDepthNMR=3
+    ParentDepth=2
+    RequiredParentName='nmr'
 fi
 
-#This generates a list of names of spectra that end in periods and renames them
+# Required utilities.
+for utility in find sort perl flock sha256sum mktemp; do
+    command -v "$utility" >/dev/null 2>&1 ||
+        die "$utility is required but was not found."
+done
 
-#generate a list of file names ending in a period
-PdSpectra=$(find "$DataPath"/*$nmrFolder/*. -maxdepth 0 -type d 2> /dev/null)	
+# Independent lock per canonical data path.
+LockDir="/tmp/nmrfolderfix-${UID}"
 
-if [[ "$PdSpectra" != '' ]]; then
-        while IFS= read -r spectrum ; do
-		
-                subfolders=$(find "$spectrum"/* -maxdepth 0 -type d) #subfolders of experiment folder
-                MoveFlag='y'
-                
-		findfids
-		if [[ "$MoveFlag" == 'y' ]]; then
-			sleep 10  #This is to make sure a new spectrum wasn't just about to start
-			subfolders=$(find "$spectrum"/* -maxdepth 0 -type d)
-			findfids
-		fi
+if ! mkdir -m 700 -- "$LockDir" 2>/dev/null; then
+    [[ -d "$LockDir" && ! -L "$LockDir" ]] ||
+        die "Lock directory exists but is not a real directory: $LockDir"
 
-                if [[ "$MoveFlag" == 'y' ]]; then
-			newnamebase=$(echo "$spectrum" | sed 's/\.$//')
-                        getname "$newnamebase"
-			mv "$spectrum" "$newname"
-                        echo "$spectrum renamed to $newname"
-			
-			if ! [[ "$ManagerEmail" == '' ]]; then
-				Send_Email "$ManagerEmail"
-			else
-				echo "no email address"
-			fi
-                fi
+    LockOwner=$(stat -c '%u' -- "$LockDir" 2>/dev/null) ||
+        die "Could not inspect lock directory: $LockDir"
 
-        done < <(echo "${PdSpectra}")
-	fi
+    [[ "$LockOwner" == "$UID" ]] ||
+        die "Lock directory is not owned by this user: $LockDir"
+fi
 
-        #generate a list of duplicate file names differing only in case, with most recent folders on top
-	DupSpectra=$(find "$DataPath"/*$nmrFolder/ -maxdepth 1 -name .svn -type d -prune -false -o 	\
-	 -printf "%T@ %Tc %p\n"  | sort -n | grep "$DataPath"'.*' -o | tac | perl -ne 				\
-	'push @{$f{lc($_)}}, $_; END{map{print @{$f{$_}}} grep {@{$f{$_}}>1} sort keys %f}')
-	
-	UniqSpectra=$(echo "$DupSpectra" | uniq -di)
-	
-#Rename most recent duplicate spectrum
-if [[ "$DupSpectra" != '' ]]; then
+chmod 700 -- "$LockDir" 2>/dev/null ||
+    die "Could not secure lock directory: $LockDir"
 
-while IFS= read -r spectrum ; do
+LockID=$(printf '%s' "$DataPath" | sha256sum) ||
+    die "Could not calculate data-path lock ID."
 
-	NewestSpectrum=$(grep -w -o -i "$spectrum" <<< $DupSpectra | head -1) #Only consider re-naming the most-recently generated folder 
-	subfolders=$(find "$NewestSpectrum"/* -maxdepth 0 -type d)
-	MoveFlag='y'
-      		
-	findfids
-	if [[ "$MoveFlag" == 'y' ]]; then
-		sleep 10 #This is to make sure a new spectrum wasn't just about to start
-		subfolders=$(find "$NewestSpectrum"/* -maxdepth 0 -type d)
-		findfids
-	fi
-	
-	if [[ "$MoveFlag" == 'y' ]]; then
-		getname "$NewestSpectrum"
-		mv "$NewestSpectrum" "$newname"
-		echo "$NewestSpectrum renamed to $newname"
+LockID=${LockID%% *}
+LockFile="${LockDir}/nmrfolderfix-${LockID}.lock"
 
-                if ! [[ "$ManagerEmail" == '' ]]; then
-                        Send_Email "$ManagerEmail"
-                else
-                        echo "no email address"
-                fi
+exec 9>"$LockFile" || die "Could not open lock file."
 
-	fi
-	done < <(echo "${UniqSpectra}")
+if ! flock -n 9; then
+    exit 0
+fi
 
-fi	
-		
-exit 1
+process_trailing_periods
+process_case_duplicates ||
+    die "Case-duplicate processing failed."
+
+exit 0
+
