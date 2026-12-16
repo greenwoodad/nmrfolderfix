@@ -118,7 +118,7 @@ The lock only coordinates instances of `nmrfolderfix`. It does not coordinate wi
 
 Cron runs with a limited environment. Use absolute paths in the crontab and ensure the cron user can read and rename the data directories and write to `/tmp`.
 
-Successful ordinary runs are intentionally quiet. Email notifications are sent only after successful renames when an email recipient has been configured. Warnings and errors may still be reported.
+Successful ordinary runs are intentionally quiet. Email notifications are sent only after successful renames when an email recipient has been configured. Warnings and errors may still be reported to cron mail.
 
 ## Operational notes and limitations
 
