@@ -20,7 +20,7 @@ set -o pipefail
 umask 077
 
 ## Defaults
-ManagerEmail='ADDEMAILHERE@UNIVERSITY.EDU'
+ManagerEmail='' # add email here if desired
 SendmailPath='/usr/sbin'
 nmrFolderFlag='y'
 SerIdleMinutes=30
